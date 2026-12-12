@@ -7,7 +7,8 @@
 //
 //  AGENT NOTES:
 //  - Liquid Glass overlay positioned at bottom of screen (iOS 26+)
-//  - Contains 4 control buttons: Saved Messages, Share, Music, Settings
+//  - Contains control buttons: Saved Messages, Share, Music, Settings
+//  - Music button shows only when Constants.Features.audioLibraryEnabled is true
 //  - Uses .glassEffect() for native Apple Liquid Glass with dynamic blur
 //  - Respects safe area insets for proper positioning
 //  - Button styling follows design system with 44pt tap targets
@@ -65,18 +66,20 @@ struct BottomControlsOverlay: View {
                     }
                 }
 
-                // Music Button
-                Button(action: {
-                    withAnimation(.spring(response: 0.3)) {
-                        showAudioPlayer.toggle()
-                    }
-                    HapticFeedback.buttonPress()
-                }) {
-                    VStack(spacing: Spacing.xs) {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 28))
-                            .foregroundColor(TextColors.primary)
-                            .frame(width: ComponentSpacing.minTapTarget, height: ComponentSpacing.minTapTarget)
+                // Music Button (hidden until real audio is hosted)
+                if Constants.Features.audioLibraryEnabled {
+                    Button(action: {
+                        withAnimation(.spring(response: 0.3)) {
+                            showAudioPlayer.toggle()
+                        }
+                        HapticFeedback.buttonPress()
+                    }) {
+                        VStack(spacing: Spacing.xs) {
+                            Image(systemName: "music.note")
+                                .font(.system(size: 28))
+                                .foregroundColor(TextColors.primary)
+                                .frame(width: ComponentSpacing.minTapTarget, height: ComponentSpacing.minTapTarget)
+                        }
                     }
                 }
 

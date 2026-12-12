@@ -28,7 +28,7 @@ final class UserPreferences {
     /// Subscription tier: "free" or "premium"
     var subscriptionTier: String
 
-    /// Subscription expiry date (nil for free users)
+    /// Subscription expiry date (nil for free users and for the lifetime purchase)
     var subscriptionExpiryDate: Date?
 
     // MARK: - Notification Settings
@@ -229,7 +229,8 @@ extension UserPreferences {
             return expiryDate > Date()
         }
 
-        return false
+        // Premium with no expiry date = lifetime purchase
+        return true
     }
 
     /// Whether a demotivation message should be sent next

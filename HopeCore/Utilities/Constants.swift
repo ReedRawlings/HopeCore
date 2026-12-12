@@ -26,6 +26,24 @@ enum Constants {
         static let buildNumber = "1"
     }
 
+    // MARK: - Feature Flags
+    enum Features {
+        /// Sleep and focus audio library.
+        /// AGENT NOTE: Off for 1.0. The tracks in `AudioTrack.sampleTracks` point at
+        /// placeholder URLs (r2.example.com), so playback fails (App Review 2.1).
+        /// Turn on only when real, licensed audio files are hosted and the URLs are updated.
+        static let audioLibraryEnabled = false
+    }
+
+    // MARK: - Legal and Account Links
+    /// AGENT NOTE: Shown on the paywall and in Settings (App Review guideline 3.1.2).
+    /// Same studio pages that Moodlet and Unshop use.
+    enum Links {
+        static let termsOfUse = URL(string: "https://yourfutureself.is/terms")!
+        static let privacyPolicy = URL(string: "https://yourfutureself.is/privacy")!
+        static let manageSubscriptions = URL(string: "https://apps.apple.com/account/subscriptions")!
+    }
+
     // MARK: - Backend Configuration
     enum Backend {
         /// R2 Cloudflare base URL for images
