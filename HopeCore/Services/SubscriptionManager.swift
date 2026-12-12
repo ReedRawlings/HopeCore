@@ -6,17 +6,22 @@
 //  Created for LLM-first development
 //
 //  AGENT NOTES:
-//  - Manages StoreKit integration for premium subscriptions
-//  - Handles free vs premium tier logic
-//  - Validates subscription status and expiry
-//  - Implements purchase flow and restoration
-//  - Updates UserPreferences based on subscription state
-//  - Future: Will integrate with App Store Connect products
+//  - StoreKit 2: loads products, buys, restores, and listens for Transaction.updates
+//  - Products: com.hopecore.premium.monthly / .yearly (auto-renewable) and
+//    .lifetime (non-consumable). They must exist in App Store Connect; for local
+//    testing select HopeCore.storekit (repo root) in the scheme's Run options.
+//  - StoreKit is the source of truth. `syncPreferences(in:)` copies the result into
+//    UserPreferences (subscriptionTier / subscriptionExpiryDate) because the rest of
+//    the app and the widget read UserPreferences.isPremium.
+//  - `statusCheckCount` goes up after each finished status check. AppRootView syncs
+//    on it, so prefs are never downgraded before the first check has finished.
+//  - Lifetime purchase = premium with expiryDate nil.
 //
 
 import Foundation
 import StoreKit
 import SwiftData
+import WidgetKit
 
 /// Manages subscription state and purchases
 /// Singleton service for centralized subscription logic
@@ -27,13 +32,16 @@ class SubscriptionManager {
     /// Current subscription status
     var subscriptionStatus: SubscriptionStatus = .free
 
-    /// Available products for purchase
+    /// Increments each time a status check finishes (0 = not checked yet)
+    var statusCheckCount = 0
+
+    /// Available products for purchase, sorted by price (low to high)
     var availableProducts: [Product] = []
 
     /// Whether products are currently loading
     var isLoadingProducts = false
 
-    /// Whether a purchase is in progress
+    /// Whether a purchase or restore is in progress
     var isPurchasing = false
 
     /// Error message if purchase fails
@@ -41,12 +49,7 @@ class SubscriptionManager {
 
     /// Active subscription tier
     var currentTier: SubscriptionTier {
-        switch subscriptionStatus {
-        case .free:
-            return .free
-        case .premium:
-            return .premium
-        }
+        subscriptionStatus.isPremium ? .premium : .free
     }
 
     // Product IDs from App Store Connect
@@ -56,7 +59,21 @@ class SubscriptionManager {
         IAPProductID.premiumLifetime.rawValue
     ]
 
+    /// Listens for transactions made outside the paywall (renewals, refunds,
+    /// Ask to Buy approvals, purchases on another device)
+    private var updatesTask: Task<Void, Never>?
+
     private init() {
+        updatesTask = Task { [weak self] in
+            for await result in Transaction.updates {
+                guard let self else { return }
+                if case .verified(let transaction) = result {
+                    await transaction.finish()
+                }
+                await self.checkSubscriptionStatus()
+            }
+        }
+
         Task {
             await loadProducts()
             await checkSubscriptionStatus()
@@ -66,51 +83,71 @@ class SubscriptionManager {
     // MARK: - Product Loading
 
     /// Load available products from App Store
-    /// AGENT NOTE: Configure products in App Store Connect first
     func loadProducts() async {
         isLoadingProducts = true
+        defer { isLoadingProducts = false }
 
         do {
             let products = try await Product.products(for: productIDs)
-            await MainActor.run {
-                self.availableProducts = products.sorted { $0.price < $1.price }
-                self.isLoadingProducts = false
-            }
+            availableProducts = products.sorted { $0.price < $1.price }
         } catch {
-            await MainActor.run {
-                print("Failed to load products: \(error)")
-                self.isLoadingProducts = false
-            }
+            print("Failed to load products: \(error)")
         }
+    }
+
+    // MARK: - Product Helpers
+
+    var monthlyProduct: Product? {
+        availableProducts.first { $0.id == IAPProductID.premiumMonthly.rawValue }
+    }
+
+    var yearlyProduct: Product? {
+        availableProducts.first { $0.id == IAPProductID.premiumYearly.rawValue }
+    }
+
+    /// Percent saved by the yearly plan against 12 months of the monthly plan.
+    /// Calculated from real store prices, never hardcoded.
+    func yearlySavingsPercent() -> Int? {
+        guard let monthly = monthlyProduct, let yearly = yearlyProduct else { return nil }
+        let twelveMonths = monthly.price * 12
+        guard twelveMonths > 0 else { return nil }
+        let ratio = (twelveMonths - yearly.price) / twelveMonths
+        let percent = NSDecimalNumber(decimal: ratio * 100).intValue
+        return percent > 0 ? percent : nil
     }
 
     // MARK: - Subscription Status
 
-    /// Check current subscription status
-    /// Validates active subscriptions and updates state
+    /// Check current entitlements and update `subscriptionStatus`
     func checkSubscriptionStatus() async {
-        // Check for active subscriptions
-        for await result in Transaction.currentEntitlements {
-            do {
-                let transaction = try checkVerified(result)
+        var hasLifetime = false
+        var latestExpiry: Date?
 
-                // Check if subscription is still valid
-                if let expirationDate = transaction.expirationDate,
-                   expirationDate > Date() {
-                    await MainActor.run {
-                        self.subscriptionStatus = .premium(expiryDate: expirationDate)
-                    }
-                    return
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let transaction) = result,
+                  productIDs.contains(transaction.productID),
+                  transaction.revocationDate == nil else {
+                continue
+            }
+
+            if let expirationDate = transaction.expirationDate {
+                if expirationDate > Date(), expirationDate > (latestExpiry ?? .distantPast) {
+                    latestExpiry = expirationDate
                 }
-            } catch {
-                print("Failed to verify transaction: \(error)")
+            } else {
+                // Non-consumable (lifetime) has no expiration date
+                hasLifetime = true
             }
         }
 
-        // No active subscription found
-        await MainActor.run {
-            self.subscriptionStatus = .free
+        if hasLifetime {
+            subscriptionStatus = .premium(expiryDate: nil)
+        } else if let latestExpiry {
+            subscriptionStatus = .premium(expiryDate: latestExpiry)
+        } else {
+            subscriptionStatus = .free
         }
+        statusCheckCount += 1
     }
 
     /// Verify transaction signature
@@ -125,13 +162,13 @@ class SubscriptionManager {
 
     // MARK: - Purchase Flow
 
-    /// Purchase a subscription product
-    /// - Parameter product: Product to purchase
-    func purchase(_ product: Product) async throws {
-        await MainActor.run {
-            isPurchasing = true
-            purchaseError = nil
-        }
+    /// Purchase a product
+    /// - Returns: true if the purchase finished and premium is now active
+    @discardableResult
+    func purchase(_ product: Product) async throws -> Bool {
+        isPurchasing = true
+        purchaseError = nil
+        defer { isPurchasing = false }
 
         do {
             let result = try await product.purchase()
@@ -139,62 +176,41 @@ class SubscriptionManager {
             switch result {
             case .success(let verification):
                 let transaction = try checkVerified(verification)
-
-                // Update subscription status
-                await checkSubscriptionStatus()
-
-                // Finish transaction
                 await transaction.finish()
-
-                await MainActor.run {
-                    isPurchasing = false
-                }
+                await checkSubscriptionStatus()
+                return subscriptionStatus.isPremium
 
             case .userCancelled:
-                await MainActor.run {
-                    isPurchasing = false
-                }
+                return false
 
             case .pending:
-                await MainActor.run {
-                    isPurchasing = false
-                    purchaseError = "Purchase is pending approval"
-                }
+                purchaseError = "Your purchase is waiting for approval. Premium unlocks when it is approved."
+                return false
 
             @unknown default:
-                await MainActor.run {
-                    isPurchasing = false
-                    purchaseError = "Unknown purchase result"
-                }
+                purchaseError = "The purchase did not finish. Please try again."
+                return false
             }
         } catch {
-            await MainActor.run {
-                isPurchasing = false
-                purchaseError = error.localizedDescription
-            }
+            purchaseError = error.localizedDescription
             throw error
         }
     }
 
     /// Restore previous purchases
     func restorePurchases() async throws {
-        await MainActor.run {
-            isPurchasing = true
-            purchaseError = nil
-        }
+        isPurchasing = true
+        purchaseError = nil
+        defer { isPurchasing = false }
 
         do {
             try await AppStore.sync()
             await checkSubscriptionStatus()
-
-            await MainActor.run {
-                isPurchasing = false
+            if !subscriptionStatus.isPremium {
+                purchaseError = "No active purchase was found for this Apple Account."
             }
         } catch {
-            await MainActor.run {
-                isPurchasing = false
-                purchaseError = "Failed to restore purchases"
-            }
+            purchaseError = "Purchases could not be restored. Check your connection and try again."
             throw error
         }
     }
@@ -202,57 +218,68 @@ class SubscriptionManager {
     // MARK: - Subscription Features
 
     /// Check if a feature is available for current tier
-    /// - Parameter feature: Feature to check
-    /// - Returns: Whether feature is available
     func isFeatureAvailable(_ feature: PremiumFeature) -> Bool {
-        switch subscriptionStatus {
-        case .free:
-            return feature.availableInFree
-        case .premium:
-            return true
-        }
+        subscriptionStatus.isPremium || feature.availableInFree
     }
 
     /// Get maximum messages per day for current tier
     var maxMessagesPerDay: Int {
-        return currentTier.maxMessagesPerDay
+        currentTier.maxMessagesPerDay
     }
 
     /// Whether demotivation messages are mandatory
     var demotivationMandatory: Bool {
-        switch subscriptionStatus {
-        case .free:
-            return true
-        case .premium:
-            return false
-        }
+        !subscriptionStatus.isPremium
     }
 
     // MARK: - UserPreferences Integration
 
+    /// Copy the StoreKit status into UserPreferences, then update the widget.
+    /// AGENT NOTE: Called by AppRootView after every finished status check.
+    func syncPreferences(in context: ModelContext) {
+        guard statusCheckCount > 0 else { return }
+        guard let preferences = try? context.fetch(FetchDescriptor<UserPreferences>()).first else { return }
+
+        let wasPremium = preferences.isPremium
+        updatePreferences(preferences)
+
+        do {
+            try context.save()
+        } catch {
+            print("Failed to save subscription status: \(error)")
+        }
+
+        if wasPremium != preferences.isPremium {
+            WidgetDataStore.updatePremiumStatus(preferences.isPremium)
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
     /// Update user preferences based on subscription
-    /// AGENT NOTE: Call this after purchase or status change
-    /// - Parameter preferences: User preferences to update
+    /// AGENT NOTE: Changes demotivation and message count only when the tier
+    /// changes, so a premium user's own choices are kept on every launch.
     func updatePreferences(_ preferences: UserPreferences) {
+        let previousTier = preferences.subscriptionTier
+
         switch subscriptionStatus {
         case .free:
-            preferences.subscriptionTier = "free"
+            preferences.subscriptionTier = SubscriptionTier.free.rawValue
             preferences.subscriptionExpiryDate = nil
+            // Mandatory for free users
             preferences.demotivationEnabled = true
-
-            // Enforce free limits
-            if preferences.messagesPerDay > 5 {
-                preferences.messagesPerDay = 5
+            if preferences.messagesPerDay > SubscriptionTier.free.maxMessagesPerDay {
+                preferences.messagesPerDay = SubscriptionTier.free.maxMessagesPerDay
             }
 
         case .premium(let expiryDate):
-            preferences.subscriptionTier = "premium"
+            preferences.subscriptionTier = SubscriptionTier.premium.rawValue
             preferences.subscriptionExpiryDate = expiryDate
-            preferences.demotivationEnabled = false // Disabled by default
-
-            // Allow premium limits
-            if preferences.messagesPerDay > 20 {
-                preferences.messagesPerDay = 20
+            if previousTier != SubscriptionTier.premium.rawValue {
+                // New premium user: demotivation off by default (can turn back on)
+                preferences.demotivationEnabled = false
+            }
+            if preferences.messagesPerDay > SubscriptionTier.premium.maxMessagesPerDay {
+                preferences.messagesPerDay = SubscriptionTier.premium.maxMessagesPerDay
             }
         }
     }
@@ -261,7 +288,8 @@ class SubscriptionManager {
 // MARK: - Subscription Status Enum
 enum SubscriptionStatus: Equatable {
     case free
-    case premium(expiryDate: Date)
+    /// expiryDate is nil for the lifetime purchase
+    case premium(expiryDate: Date?)
 
     var displayName: String {
         switch self {

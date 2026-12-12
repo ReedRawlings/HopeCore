@@ -69,7 +69,9 @@ struct HopeCoreApp: App {
     init() {
         // Initialize services
         _ = NotificationManager.shared
-        _ = AudioManager.shared
+        // AGENT NOTE: AudioManager is created lazily, the first time a track plays.
+        // Creating it here took over the audio session at launch and stopped the
+        // user's own music or podcast.
         _ = ImageCacheManager.shared
         _ = MessageService.shared
         _ = SubscriptionManager.shared
@@ -200,6 +202,7 @@ struct AppRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Query private var preferences: [UserPreferences]
     @StateObject private var deepLinkHandler = DeepLinkHandler.shared
+    private var subscriptionManager = SubscriptionManager.shared
 
     var body: some View {
         Group {
@@ -224,6 +227,14 @@ struct AppRootView: View {
             
             // Ensure widget has data on app launch
             ensureWidgetHasData()
+
+            // Copy StoreKit status into preferences (no-op until the first check finishes)
+            subscriptionManager.syncPreferences(in: modelContext)
+        }
+        .onChange(of: subscriptionManager.statusCheckCount) { _, _ in
+            // AGENT NOTE: Runs after every StoreKit status check (launch, purchase,
+            // restore, renewal, refund) so UserPreferences.isPremium stays correct
+            subscriptionManager.syncPreferences(in: modelContext)
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             // Schedule background tasks when app goes to background
@@ -235,6 +246,8 @@ struct AppRootView: View {
             // Refresh widget data when app becomes active
             if newPhase == .active {
                 MessageService.shared.refreshWidgetData()
+                // Catch expiries and refunds that happened while the app was closed
+                Task { await subscriptionManager.checkSubscriptionStatus() }
             }
         }
         .onOpenURL { url in

@@ -7,7 +7,8 @@
 //
 //  AGENT NOTES:
 //  - User preferences for notifications, subscription, sounds
-//  - Premium subscription upsell for free users
+//  - Premium upsell row opens PaywallView (StoreKit purchase, 3.1.2 disclosures)
+//  - About: Manage Subscription, Restore Purchases, Terms of Use, Privacy Policy
 //  - Toggle demotivation messages (premium only)
 //  - Notification frequency and timing controls
 //  - Quiet hours configuration
@@ -33,6 +34,7 @@ struct SettingsView: View {
 
     @State private var showPremiumSheet = false
     @State private var settingsChanged = false
+    @State private var restoreResult: String?
 
     /// Notification manager for checking/requesting permissions
     private var notificationManager = NotificationManager.shared
@@ -92,7 +94,18 @@ struct SettingsView: View {
                 }
             }
             .sheet(isPresented: $showPremiumSheet) {
-                premiumUpsellSheet
+                PaywallView()
+            }
+            .alert(
+                "Restore Purchases",
+                isPresented: Binding(
+                    get: { restoreResult != nil },
+                    set: { if !$0 { restoreResult = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(restoreResult ?? "")
             }
             .onAppear {
                 // Refresh notification status when view appears
@@ -127,7 +140,7 @@ struct SettingsView: View {
                             .font(AppFonts.subtitle)
                             .foregroundColor(TextColors.primary)
 
-                        Text("Unlock 20 messages/day, remove demotivation messages, and more")
+                        Text("Up to 20 messages a day, and turn off demotivation messages")
                             .font(AppFonts.smallBody)
                             .foregroundColor(TextColors.secondary)
                     }
@@ -509,6 +522,35 @@ struct SettingsView: View {
                         .foregroundColor(TextColors.tertiary)
                 }
             }
+
+            if isPremium {
+                Link(destination: Constants.Links.manageSubscriptions) {
+                    Text("Manage Subscription")
+                        .foregroundColor(AccentColors.primary)
+                }
+            }
+
+            Button("Restore Purchases") {
+                HapticFeedback.buttonPress()
+                Task {
+                    let manager = SubscriptionManager.shared
+                    try? await manager.restorePurchases()
+                    restoreResult = manager.subscriptionStatus.isPremium
+                        ? "Premium is active again."
+                        : (manager.purchaseError ?? "No active purchase was found.")
+                }
+            }
+            .foregroundColor(AccentColors.primary)
+
+            Link(destination: Constants.Links.termsOfUse) {
+                Text("Terms of Use")
+                    .foregroundColor(AccentColors.primary)
+            }
+
+            Link(destination: Constants.Links.privacyPolicy) {
+                Text("Privacy Policy")
+                    .foregroundColor(AccentColors.primary)
+            }
         } header: {
             Text("About")
                 .foregroundColor(TextColors.secondary)
@@ -566,95 +608,6 @@ struct SettingsView: View {
             }
         }
         .padding(.vertical, Spacing.xs)
-    }
-
-    // MARK: - Premium Upsell Sheet
-
-    private var premiumUpsellSheet: some View {
-        NavigationStack {
-            ZStack {
-                BackgroundColors.primary
-                    .ignoresSafeArea()
-
-                VStack(spacing: Spacing.xl) {
-                    // Icon
-                    Image(systemName: "star.circle.fill")
-                        .font(.system(size: 80))
-                        .foregroundColor(AccentColors.warmth)
-                        .padding(.top, Spacing.xxl)
-
-                    // Title
-                    Text("Upgrade to Premium")
-                        .font(AppFonts.display)
-                        .foregroundColor(TextColors.primary)
-
-                    // Features
-                    VStack(alignment: .leading, spacing: Spacing.md) {
-                        featureRow(icon: "envelope.fill", text: "Up to 20 messages per day")
-                        featureRow(icon: "xmark.circle.fill", text: "Disable demotivation messages")
-                        featureRow(icon: "sparkles", text: "Priority access to new features")
-                        featureRow(icon: "arrow.clockwise", text: "Sync across devices")
-                    }
-                    .padding(.horizontal, Spacing.xxl)
-
-                    Spacer()
-
-                    // Pricing (placeholder)
-                    VStack(spacing: Spacing.sm) {
-                        Text("$4.99/month")
-                            .font(AppFonts.title)
-                            .foregroundColor(TextColors.primary)
-
-                        Text("or $39.99/year (save 33%)")
-                            .supportingTextStyle()
-                    }
-
-                    // Subscribe Button
-                    Button(action: {
-                        // AGENT NOTE: Integrate with SubscriptionManager
-                        HapticFeedback.buttonPress()
-                    }) {
-                        Text("Subscribe Now")
-                            .primaryButtonStyle()
-                    }
-                    .padding(.horizontal, ScreenLayout.horizontalMargin)
-
-                    // Restore Button
-                    Button(action: {
-                        // AGENT NOTE: Restore purchases
-                        HapticFeedback.buttonPress()
-                    }) {
-                        Text("Restore Purchases")
-                            .font(AppFonts.buttonSecondary)
-                            .foregroundColor(TextColors.secondary)
-                    }
-                    .padding(.bottom, ScreenLayout.bottomMargin)
-                }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Close") {
-                        showPremiumSheet = false
-                    }
-                }
-            }
-        }
-    }
-
-    private func featureRow(icon: String, text: String) -> some View {
-        HStack(spacing: Spacing.md) {
-            Image(systemName: icon)
-                .font(.system(size: 24))
-                .foregroundColor(AccentColors.primary)
-                .frame(width: 32)
-
-            Text(text)
-                .font(AppFonts.regularBody)
-                .foregroundColor(TextColors.primary)
-
-            Spacer()
-        }
     }
 
     // MARK: - Actions

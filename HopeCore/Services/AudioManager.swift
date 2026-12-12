@@ -68,7 +68,8 @@ class AudioManager: NSObject {
 
     private override init() {
         super.init()
-        configureAudioSession()
+        // AGENT NOTE: The audio session is configured in playTrack(_:), not here.
+        // Activating a .playback session at init stops other apps' audio.
     }
 
     // MARK: - Audio Session Configuration
@@ -102,6 +103,9 @@ class AudioManager: NSObject {
 
         currentTrack = track
         playbackState = .loading
+
+        // Take the audio session only when the user starts a track
+        configureAudioSession()
 
         // Determine URL (local file or remote stream)
         let url: URL?
